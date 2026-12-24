@@ -4,6 +4,7 @@
 # geçmiş ve projeler kendi klasöründe kalır.
 import calendar
 import glob
+import hashlib
 import json
 import os
 import re
@@ -159,6 +160,7 @@ Kullanım:
   clsw generate 3           3 yeni profil aç (sıradaki numaralarla: claude7, claude8 …)
   clsw list                 Hesaplar, limitler, reset hakları, ödeme tarihi
   clsw odeme claude 22      Listede ~ ile tahmin edilen ödeme gününü düzelt (ayın günü)
+  clsw trust [alan …|off]   Bu alan adlı hesaplar arası geçişte Claude Code'un hesap sorusunu önle
   clsw fix                  "hesap uyuşmuyor" onarımı: .claude.json'u token'ın hesabına göre düzelt
   clsw process              Açık Claude oturumları; eş: ps, oturum
   clsw cost                 İstem / iş başına maliyet (son 24 saat); eş: maliyet
@@ -179,6 +181,9 @@ Hesap değiştirme:
   bir profildeki oturum varsa önce sorar (etkileşimsizse durur; geçmek için --force).
   5 saatlik penceresi başlamamış hesaba küçük bir istek gönderilip pencere başlatılır
   (kapatmak: CLAUDESWAP_NO_ACTIVATE=1).
+  Açık oturumun hesabı değişince Claude Code "This session belongs to another account" diye sorar ve
+  cevaplanana dek bekler. clsw trust example.com ile iki hesap da o alandaysa clsw onayı önceden yazar;
+  soru çıkmaz (oturum geçmişi yeni hesapla sürer). Liste: clsw trust · kapatmak: clsw trust off
 
 Açık oturumlar (clsw process):
   Her claude sürecinin profili, klasörü, durumu ve nasıl açıldığı (terminal, claude -p, kanal):
@@ -518,6 +523,39 @@ USAGE_CACHE_TTL = 1800               # sn; 429'da bu kadar eski önbellek göste
 _usage_lock = threading.Lock()
 
 
+# profile yanıtı (e-posta/uuid) token değişmedikçe aynı; her list'te sormak en yavaş isteği bekletiyordu.
+# Anahtar token özeti: yuvaya başka hesapla giriş yapılınca token değişir, önbellek ıskalar.
+PROFILE_TTL = 7 * 86400
+
+
+def profile_key(o):
+    tok = o.get("refreshToken") or o.get("accessToken")
+    return hashlib.sha256(tok.encode()).hexdigest()[:24] if tok else None
+
+
+def profile_cache_get(o):
+    hit = (read_json(_state("profile-cache.json")) or {}).get(profile_key(o) or "-") or {}
+    if hit.get("email") and time.time() - hit.get("ts", 0) < PROFILE_TTL:
+        return hit
+    return None
+
+
+def profile_cache_put(o, email, uuid):
+    key = profile_key(o)
+    if not key or not email:
+        return
+    with _usage_lock:
+        cache = read_json(_state("profile-cache.json")) or {}
+        now = time.time()
+        cache = {k: v for k, v in cache.items() if now - v.get("ts", 0) < PROFILE_TTL}
+        cache[key] = {"ts": now, "email": email, "uuid": uuid}
+        try:
+            os.makedirs(STATE_ROOT, mode=0o700, exist_ok=True)
+            atomic_write(_state("profile-cache.json"), json.dumps(cache, ensure_ascii=False).encode())
+        except OSError:
+            pass
+
+
 def usage_cache_put(key, usage, src):
     if isinstance(key, dict):                  # eski çağrı biçimi: oauth sözlüğü
         key = key.get("accountUuid")
@@ -696,12 +734,16 @@ def fetch_live(info):
             cached = (read_json(_state("usage-cache.json")) or {}).get(usage_key(info) or "-") or {}
             fresh = (cached.get("src") == "api" and isinstance(cached.get("usage"), dict)
                      and time.time() - cached.get("ts", 0) < USAGE_FRESH)
+            known = profile_cache_get(o)
             with ThreadPoolExecutor(2) as ex:
-                f_prof = ex.submit(api_get, o["accessToken"], "profile")
+                f_prof = None if known else ex.submit(api_get, o["accessToken"], "profile")
                 f_usage = None if fresh else ex.submit(api_get, o["accessToken"], USAGE_PATH)
-                prof = f_prof.result()
-                info["token_email"] = (prof.get("account") or {}).get("email")
-                info["token_uuid"] = (prof.get("account") or {}).get("uuid")
+                if known:
+                    info["token_email"], info["token_uuid"] = known["email"], known.get("uuid")
+                else:
+                    acct = f_prof.result().get("account") or {}
+                    info["token_email"], info["token_uuid"] = acct.get("email"), acct.get("uuid")
+                    profile_cache_put(o, info["token_email"], info["token_uuid"])
                 try:
                     if fresh:                    # arka arkaya clsw list: az önceki sonuç, API'yi yormadan
                         info["usage"] = cached["usage"]
@@ -2364,6 +2406,64 @@ def nudge_sessions(slots):
             pass
 
 
+# Claude Code'un "bu oturum başka hesaba ait" sorusu: "Continue, and don't ask again" seçilince profilin
+# .claude.json'una approvedAccountMoves["login:<hesap>:<org>>login:<hesap>:<org>"] = true yazar (2.1.348'de
+# görüldü, belgelenmemiş). Güvenilen alanlar arasında clsw bunu geçişte önceden yazar; tmux dışındaki
+# terminal oturumları da soruda takılmaz. Alan adı değişirse soru geri gelir, geçiş bozulmaz.
+TRUST_CMDS = ("trust", "guven", "güven")
+TRUST_FILE = "trust-domains"
+
+
+def trusted_domains():
+    try:
+        with open(_state(TRUST_FILE), encoding="utf-8") as f:
+            return {x.strip().lower().lstrip("@") for x in f if x.strip() and not x.startswith("#")}
+    except OSError:
+        return set()
+
+
+def cmd_trust(args):
+    cur = trusted_domains()
+    if args == ["off"]:
+        cur = set()
+    else:
+        for d in args:
+            d = d.strip().lower().lstrip("@")
+            if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", d):
+                die(f"Alan adı değil: {d} (örnek: clsw trust example.com)", 2)
+            cur.add(d)
+    if args:
+        os.makedirs(STATE_ROOT, mode=0o700, exist_ok=True)
+        atomic_write(_state(TRUST_FILE), "".join(d + "\n" for d in sorted(cur)).encode())
+    if cur:
+        print("Hesap sorusu önlenen alanlar: " + ", ".join(sorted(cur)))
+        print(dim("  İki hesap da bu alandaysa geçişte açık oturumlar soru sormadan yeni hesapla sürer."))
+    else:
+        print("Güvenilen alan yok; açık oturum hesap değişince Claude Code sorar.")
+
+
+def _login_id(global_json):
+    o = (global_json or {}).get("oauthAccount") or {}
+    if o.get("accountUuid") and o.get("organizationUuid"):
+        return f"login:{o['accountUuid']}:{o['organizationUuid']}", (o.get("emailAddress") or "").lower()
+    return None, None
+
+
+def approve_moves(ja, jb, before_a, before_b):
+    """Değişimden önceki iki hesap güvenilen alandaysa iki profile de iki yönlü onayı yazar."""
+    (ia, ea), (ib, eb) = _login_id(before_a), _login_id(before_b)
+    trusted = trusted_domains()
+    if not (ia and ib and ia != ib and trusted
+            and ea.rpartition("@")[2] in trusted and eb.rpartition("@")[2] in trusted):
+        return False
+    for j in (ja, jb):
+        moves = j.get("approvedAccountMoves")
+        moves = dict(moves) if isinstance(moves, dict) else {}
+        moves[f"{ia}>{ib}"] = moves[f"{ib}>{ia}"] = True
+        j["approvedAccountMoves"] = moves
+    return True
+
+
 def cmd_swap(a, b):
     """Değişen profilleri döner (değişiklik yoksa boş liste)."""
     if a == b:
@@ -2391,10 +2491,12 @@ def cmd_swap(a, b):
         ea, eb = account_email(ja) or "giriş yok", account_email(jb) or "giriş yok"
 
         backup = make_backup(raw)
+        before_a, before_b = dict(ja), dict(jb)
         for k in ACCOUNT_KEYS:
             va, vb = ja.get(k, MISSING), jb.get(k, MISSING)
             _set_or_pop(ja, k, vb)
             _set_or_pop(jb, k, va)
+        approved = approve_moves(ja, jb, before_a, before_b)
 
         try:
             write_creds(a, raw[(b["name"], "creds")])
@@ -2423,6 +2525,8 @@ def cmd_swap(a, b):
     print(f"  {bold(a['name']):<8}  {ea:<{w}}  →  {bold(na)}")
     print(f"  {bold(b['name']):<8}  {eb:<{w}}  →  {bold(nb)}")
     print(dim(f"  Yedek: {tilde(backup)}"))
+    if approved:
+        print(dim("  Açık oturumlarda hesap sorusu çıkmaz (clsw trust)."))
 
     nudge_sessions(pair)
     names = {s["name"] for s in pair}
@@ -3051,6 +3155,9 @@ def dispatch(argv):
     FORCE = len(args) != len(argv) - 1
     cmd = args[0] if args else "help"
     by_name = {s["name"]: s for s in SLOTS}
+    if cmd.lower() in TRUST_CMDS:
+        cmd_trust(args[1:])
+        return []
     if cmd.lower() in GENERATE_CMDS:
         cmd_generate(args[1:])
         return []

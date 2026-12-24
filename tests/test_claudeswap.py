@@ -130,6 +130,60 @@ class SwapTests(unittest.TestCase):
         self.assertFalse(Path(self.slots[2]['creds']).exists())
 
 
+class TrustTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.g = load(self.root)
+        self.slots = self.g['SLOTS']
+        self.seed(0, 'ali@ornek.test', 'A', 'OA')
+        self.seed(1, 'veli@ornek.test', 'B', 'OB')
+
+    def seed(self, index, email, uuid, org):
+        s = self.slots[index]
+        Path(s['dir']).mkdir(exist_ok=True)
+        Path(s['json']).write_text(json.dumps({'oauthAccount': {
+            'emailAddress': email, 'accountUuid': uuid, 'organizationUuid': org},
+            'approvedAccountMoves': {'login:X:OX>login:Y:OY': True}}))
+        Path(s['creds']).write_text(json.dumps({'claudeAiOauth': {'accessToken': email}}))
+
+    def call(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.g['main'](['claudeswap', *args])
+        return out.getvalue()
+
+    def moves(self, index):
+        return json.loads(Path(self.slots[index]['json']).read_text()).get('approvedAccountMoves')
+
+    def test_without_trust_nothing_written(self):
+        self.call('claude', 'claude2')
+        self.assertEqual(self.moves(0), {'login:X:OX>login:Y:OY': True})
+
+    def test_trusted_swap_approves_both_ways_in_both_profiles(self):
+        self.assertIn('ornek.test', self.call('trust', '@ORNEK.test'))
+        self.assertIn('hesap sorusu çıkmaz', self.call('claude', 'claude2'))
+        want = {'login:X:OX>login:Y:OY': True, 'login:A:OA>login:B:OB': True, 'login:B:OB>login:A:OA': True}
+        self.assertEqual(self.moves(0), want)
+        self.assertEqual(self.moves(1), want)
+        self.assertEqual(json.loads(Path(self.slots[0]['json']).read_text())['oauthAccount']['emailAddress'],
+                         'veli@ornek.test')
+
+    def test_other_domain_not_approved(self):
+        self.seed(1, 'veli@diger.test', 'B', 'OB')
+        self.call('trust', 'ornek.test')
+        self.call('claude', 'claude2')
+        self.assertEqual(self.moves(0), {'login:X:OX>login:Y:OY': True})
+
+    def test_trust_off_and_bad_domain(self):
+        self.call('trust', 'ornek.test')
+        self.assertIn('Güvenilen alan yok', self.call('trust', 'off'))
+        with self.assertRaises(SystemExit):
+            self.call('trust', 'ornek')
+        self.assertEqual(self.g['trusted_domains'](), set())
+
+
 class ExpiryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1115,6 +1169,19 @@ class UsageCacheTests(unittest.TestCase):
         info = self.g['fetch_live'](dict(self.info))
         self.assertEqual(info['usage']['five_hour']['utilization'], 1)
         self.assertEqual(self.calls, ['profile'])
+
+    def test_profile_cached_per_token(self):
+        self.api()
+        info = self.g['fetch_live'](dict(self.info))
+        self.assertEqual(info['token_email'], 'a@example.test')
+        self.calls.clear()
+        info = self.g['fetch_live'](dict(self.info))
+        self.assertEqual(info['token_email'], 'a@example.test')
+        self.assertNotIn('profile', self.calls)                              # ikinci list profili sormaz
+        other = dict(self.info, oauth=dict(self.info['oauth'], refreshToken='baska-hesap'))
+        self.calls.clear()
+        self.g['fetch_live'](other)
+        self.assertIn('profile', self.calls)                                 # yeni giriş: yeniden sorulur
 
     def test_rate_limited_uses_recent_cache_without_measuring(self):
         self.put(20 * 60)
