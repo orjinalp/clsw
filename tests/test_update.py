@@ -144,7 +144,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.installed, [])                 # kendi dosyasını değiştirmez
 
     def test_npm_update_hands_over_to_launcher(self):
-        g = runpy.run_path(str(SCRIPT))['main'].__globals__
+        g = self.g                                       # gerçek STATE_ROOT ile çalışan clsw web'i durduruyordu
         with mock.patch.dict(os.environ, {'CLSW_LAUNCHER_UPDATE': '1'}), self.assertRaises(SystemExit) as cm:
             g['managed_update']('npm', ['clsw', 'list'])
         self.assertEqual(cm.exception.code, g['LAUNCHER_UPDATE_EXIT'])
@@ -290,7 +290,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.installed, [])
 
     def test_npm_update_only_code_for_new_launcher(self):
-        g = runpy.run_path(str(SCRIPT))['main'].__globals__
+        g = self.g                                       # gerçek STATE_ROOT ile çalışan clsw web'i durduruyordu
         with mock.patch.dict(os.environ, {'CLSW_LAUNCHER_UPDATE': '1', 'CLSW_LAUNCHER': '2'}), \
                 self.assertRaises(SystemExit) as cm:
             g['managed_update']('npm', None)

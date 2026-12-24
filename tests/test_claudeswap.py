@@ -992,6 +992,91 @@ class GenerateTests(unittest.TestCase):
         self.assertIn('clsw generate 3', self.g['HELP'])
 
 
+class PaymentTests(unittest.TestCase):
+    """ÖDEME sütunu: sunucu sonraki ödeme gününü vermiyor; başlangıçtan aylık tahmin (~) ya da kullanıcının yazdığı gün."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.g = load(Path(self.tmp.name))
+        self.g['USE_COLOR'] = False
+        for name in ('bold', 'dim', 'red', 'green', 'yellow'):
+            self.g[name] = lambda s: s
+        self.g['fetch_live'] = lambda i: {**i, 'status': 'test'}
+
+    def seed(self, index, email, uuid, start='2026-11-13T12:00:00.945401Z'):
+        s = self.g['SLOTS'][index]
+        Path(s['dir']).mkdir(exist_ok=True)
+        Path(s['json']).write_text(json.dumps({'oauthAccount': {
+            'emailAddress': email, 'accountUuid': uuid, 'subscriptionCreatedAt': start}}))
+
+    def run_cmd(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.g['dispatch'](['clsw', *args])
+        return out.getvalue()
+
+    def row(self, email):
+        return next(x for x in self.run_cmd('list').splitlines() if email in x)
+
+    def test_next_monthly(self):
+        from datetime import datetime as d
+        nxt = self.g['next_monthly']
+        self.assertEqual(nxt(d(2026, 11, 13, 18), d(2026, 12, 24)), d(2027, 1, 13, 18))        # yıl geçişi
+        self.assertEqual(nxt(d(2026, 11, 13, 18), d(2026, 12, 13, 17)), d(2026, 12, 13, 18))   # bugün, saati gelmedi
+        self.assertEqual(nxt(d(2026, 11, 13, 18), d(2026, 12, 13, 18)), d(2027, 1, 13, 18))    # saati geldi: sıradaki
+        self.assertEqual(nxt(d(2026, 1, 31), d(2026, 2, 1)), d(2026, 2, 28))                   # kısa ay: son gün
+        self.assertEqual(nxt(d(2026, 1, 31), d(2026, 2, 28)), d(2026, 3, 31))                  # 28'e kaymaz
+
+    def test_payment_cell(self):
+        from datetime import datetime, timezone
+        cell = self.g['payment_cell']
+        now = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+        self.assertEqual(cell('2026-11-13T12:00:00.945401Z', now=now), '~13 Oca 19g 21sa')
+        local = datetime(2026, 12, 24, 18, 0).astimezone()
+        self.assertEqual(cell('2026-11-13T12:00:00Z', 22, local), '22 Oca 28g 6sa')            # kullanıcının günü kazanır
+        self.assertEqual(cell(None, 22, local), '22 Oca 28g 6sa')
+        for bad in (None, '', 'bozuk'):
+            self.assertEqual(cell(bad, now=now), '-', bad)
+
+    def test_payment_cell_warns_in_last_three_days(self):
+        from datetime import datetime, timezone
+        self.g['yellow'] = lambda s: f'<{s}>'
+        now = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+        self.assertEqual(self.g['payment_cell']('2026-11-26T12:00:00Z', now=now), '<~26 Ara> 1g 21sa')
+        self.assertEqual(self.g['payment_cell']('2026-11-28T12:00:00Z', now=now), '~28 Ara 3g 21sa')
+
+    def test_list_shows_payment_date(self):
+        self.seed(0, 'a@example.test', 'U1')
+        self.assertIn('ÖDEME', self.run_cmd('list'))
+        self.assertRegex(self.row('a@example.test'), r' ~13 [A-ZŞ]\w{2} \d')
+
+    def test_list_hides_date_of_another_account(self):
+        self.seed(0, 'a@example.test', 'U1')
+        self.g['fetch_live'] = lambda i: {**i, 'token_email': 'b@example.test'}               # "hesap uyuşmuyor"
+        self.assertNotIn('~13', self.row('b@example.test  '))
+
+    def test_day_is_stored_per_account_and_moves_with_it(self):
+        self.seed(0, 'a@example.test', 'U1')
+        self.assertIn("22", self.run_cmd('odeme', 'claude', '22'))
+        self.seed(0, 'b@example.test', 'U2')
+        self.seed(1, 'a@example.test', 'U1')
+        self.assertRegex(self.row('a@example.test'), r' 22 [A-ZŞ]\w{2} \d')
+        self.assertIn('~13', self.row('b@example.test'))
+        self.run_cmd('ödeme', 'claude', '5')
+        self.assertRegex(self.row('b@example.test'), r' 5 [A-ZŞ]\w{2} \d')
+        self.assertRegex(self.row('a@example.test'), r' 22 [A-ZŞ]\w{2} \d')
+        self.assertNotIn('~', self.run_cmd('list'))                                           # tahmin yoksa açıklaması da yok
+
+    def test_bad_payment_day_rejected(self):
+        self.seed(0, 'a@example.test', 'U1')
+        for args in (['claude'], ['claude', '0'], ['claude', '32'], ['claude', 'x'], ['yok@example.test', '5'],
+                     ['claude2', '5']):
+            with self.assertRaises(SystemExit) as e:
+                self.run_cmd('odeme', *args)
+            self.assertEqual(e.exception.code, 2, args)
+        self.assertIn('~13', self.row('a@example.test'))
+
+
 class UsageCacheTests(unittest.TestCase):
     def setUp(self):
         import time

@@ -2,6 +2,7 @@
 # claudeswap — claude, claude2, claude3 … profillerinin hesaplarını yer değiştirir.
 # Yalnızca hesap girişi ve hesap bilgisi taşınır; ayarlar, plugin'ler, hafıza,
 # geçmiş ve projeler kendi klasöründe kalır.
+import calendar
 import glob
 import json
 import os
@@ -156,7 +157,8 @@ Kullanım:
   clsw claude2 claude4      İki profilin hesaplarını değiştir
   clsw empty                İlk giriş yapılmamış profili claude ile değiştir
   clsw generate 3           3 yeni profil aç (sıradaki numaralarla: claude7, claude8 …)
-  clsw list                 Hesaplar, limitler, reset hakları
+  clsw list                 Hesaplar, limitler, reset hakları, ödeme tarihi
+  clsw odeme claude 22      Listede ~ ile tahmin edilen ödeme gününü düzelt (ayın günü)
   clsw fix                  "hesap uyuşmuyor" onarımı: .claude.json'u token'ın hesabına göre düzelt
   clsw process              Açık Claude oturumları; eş: ps, oturum
   clsw cost                 İstem / iş başına maliyet (son 24 saat); eş: maliyet
@@ -472,6 +474,7 @@ def slot_info(s):
         "oauth": creds.get("claudeAiOauth") or {},
         "email": acct.get("emailAddress") if isinstance(acct, dict) else None,
         "account_uuid": acct.get("accountUuid") if isinstance(acct, dict) else None,
+        "sub_start": acct.get("subscriptionCreatedAt") if isinstance(acct, dict) else None,
     }
 
 
@@ -755,6 +758,34 @@ def expires_cell(o, now=None):
     if t <= now:
         return red(txt + " (dolmuş)")
     return yellow(txt) if t - now < 3 * 86400 else txt
+
+
+def next_monthly(start, now):
+    """start'tan aylık yinelenen, now'dan sonraki ilk an; o gün ayda yoksa ayın son günü."""
+    n = (now.year - start.year) * 12 + now.month - start.month
+    while True:
+        y, m = divmod(start.year * 12 + start.month - 1 + n, 12)
+        at = start.replace(year=y, month=m + 1, day=min(start.day, calendar.monthrange(y, m + 1)[1]))
+        if at > now:
+            return at
+        n += 1
+
+
+def payment_cell(start, day=None, now=None):
+    """ÖDEME: aboneliğin yenileneceği gün + kalan süre; 3 günden az kaldıysa sarı. API sonraki ödeme gününü vermiyor:
+    clsw odeme ile yazılan gün yoksa abonelik başlangıcından aylık tahmin (~)."""
+    now = datetime.now(timezone.utc) if now is None else now
+    if day:
+        now = now.astimezone().replace(tzinfo=None)   # yazılan gün yerel takvime göre
+        at = shown = next_monthly(datetime(now.year, 1, day), now)
+    elif epoch(start):
+        at = next_monthly(datetime.fromtimestamp(epoch(start), timezone.utc), now)
+        shown = at.astimezone()
+    else:
+        return dim("-")
+    left = (at - now).total_seconds()
+    txt = f"{'' if day else '~'}{shown.day} {TR_MONTHS[shown.month - 1]}"
+    return (yellow(txt) if left < 3 * 86400 else txt) + dim(" " + fmt_delta(left))
 
 
 def parse_iso(s):
@@ -2128,6 +2159,24 @@ def activate(slots):
 LIST_SLOTS = 6   # clsw list claude … claude6'yı gösterir; sonrakiler girişliyse ya da clsw generate ile açıldıysa
 
 
+PAYDAY_CMDS = ("odeme", "ödeme", "payment")
+PAYDAY_FILE = "odeme.json"           # accountUuid → ayın günü; hesap profil değiştirince gün onunla gider
+
+
+def cmd_payday(args):
+    by_name = {s["name"]: s for s in SLOTS}
+    if len(args) != 2 or args[0] not in by_name or not args[1].isdecimal() or not 1 <= int(args[1]) <= 31:
+        die("Kullanım: clsw odeme <profil> <ayın günü>  (örn. clsw odeme claude 22)", 2)
+    acct = (read_json(by_name[args[0]]["json"]) or {}).get("oauthAccount") or {}
+    if not acct.get("accountUuid"):
+        die(f"{args[0]} profilinde hesap yok.", 2)
+    days = read_json(_state(PAYDAY_FILE)) or {}
+    days[acct["accountUuid"]] = int(args[1])
+    os.makedirs(STATE_ROOT, mode=0o700, exist_ok=True)
+    atomic_write(_state(PAYDAY_FILE), json.dumps(days).encode())
+    print(green("✓ ") + f"{acct.get('emailAddress')}: sıradaki ödeme {payment_cell(None, int(args[1]))}")
+
+
 def cmd_list():
     infos = [slot_info(s) for s in SLOTS[:LIST_SLOTS]]
     infos += [i for i in map(slot_info, SLOTS[LIST_SLOTS:]) if i["oauth"].get("accessToken") or i["email"]
@@ -2137,6 +2186,7 @@ def cmd_list():
     remember_accounts({i["token_uuid"]: i["token_email"] for i in infos if i.get("token_uuid") and i.get("token_email")})
 
     rows, mismatch = [], []
+    paydays = read_json(_state(PAYDAY_FILE)) or {}
     for i in infos:
         email = i.get("token_email") or i["email"] or "-"
         if i.get("status"):
@@ -2150,16 +2200,22 @@ def cmd_list():
             age = fmt_delta(max(60, time.time() - (i.get("usage_ts") or time.time())))   # en az "1dk"
             status += dim(f" · {'ölçüm ' if i['usage_src'] == 'olcum' else ''}{age}")
         u = i.get("usage") or {}
+        same = i.get("token_email") in (None, i["email"])   # başlangıç .claude.json'dan: başka hesabınki yazılmasın
         rows.append([bold(i["slot"]["name"]), email, plan_label(i["oauth"]),
                      usage_cell(u.get("five_hour")), usage_cell(u.get("seven_day")),
-                     resets_cell(u), expires_cell(i["oauth"]), status])
+                     resets_cell(u), expires_cell(i["oauth"]),
+                     payment_cell(i["sub_start"], paydays.get(i["account_uuid"])) if same else dim("-"), status])
 
     print(bold("Hesaplar"))
-    print_table(["KOMUT", "HESAP", "PLAN", "5 SAAT", "7 GÜN", "RESET", "EXPIRES AT", "DURUM"], rows)
+    print_table(["KOMUT", "HESAP", "PLAN", "5 SAAT", "7 GÜN", "RESET", "EXPIRES AT", "ÖDEME", "DURUM"], rows)
     print(dim("  5 SAAT / 7 GÜN: % kullanım + sıfırlanmasına kalan süre"))
     print(dim("  RESET = kalan limit sıfırlama hakkı + son kullanma tarihi · yeşil: şimdi kullanılabilir"
               " · kullanmak için o profili açıp /limit-reset"))
     print(dim("  EXPIRES AT = girişin bittiği an; sonra o profili açıp /login"))
+    guess = any("~" in r[-2] for r in rows)
+    print(dim("  ÖDEME = aboneliğin yenileneceği gün + kalan süre" + (
+        " · ~ = abonelik başlangıcına göre tahmin; plan yükselttiysen gün kayar, düzeltmek için: clsw odeme claude 22"
+        if guess else "")))
     statuses = {i.get("status") for i in infos}
     if statuses & set(NEEDS_LOGIN):
         print(dim("  " + " / ".join(x for x in NEEDS_LOGIN if x in statuses) + " = o profili açıp /login"))
@@ -2997,6 +3053,9 @@ def dispatch(argv):
     by_name = {s["name"]: s for s in SLOTS}
     if cmd.lower() in GENERATE_CMDS:
         cmd_generate(args[1:])
+        return []
+    if cmd.lower() in PAYDAY_CMDS:
+        cmd_payday(args[1:])
         return []
     if len(args) > 2:
         die("En fazla iki profil belirt. Kullanım: claudeswap help", 2)
