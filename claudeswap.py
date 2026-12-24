@@ -158,9 +158,8 @@ Kullanım:
   clsw claude2 claude4      İki profilin hesaplarını değiştir
   clsw empty                İlk giriş yapılmamış profili claude ile değiştir
   clsw generate 3           3 yeni profil aç (sıradaki numaralarla: claude7, claude8 …)
-  clsw list                 Hesaplar, limitler, reset hakları, ödeme tarihi
+  clsw list                 Hesaplar, limitler, reset hakları, ödeme tarihi, otomatik ödeme
   clsw odeme claude 22      Listede ~ ile tahmin edilen ödeme gününü düzelt (ayın günü)
-  clsw trust [alan …|off]   Bu alan adlı hesaplar arası geçişte Claude Code'un hesap sorusunu önle
   clsw fix                  "hesap uyuşmuyor" onarımı: .claude.json'u token'ın hesabına göre düzelt
   clsw process              Açık Claude oturumları; eş: ps, oturum
   clsw cost                 İstem / iş başına maliyet (son 24 saat); eş: maliyet
@@ -181,9 +180,8 @@ Hesap değiştirme:
   bir profildeki oturum varsa önce sorar (etkileşimsizse durur; geçmek için --force).
   5 saatlik penceresi başlamamış hesaba küçük bir istek gönderilip pencere başlatılır
   (kapatmak: CLAUDESWAP_NO_ACTIVATE=1).
-  Açık oturumun hesabı değişince Claude Code "This session belongs to another account" diye sorar ve
-  cevaplanana dek bekler. clsw trust example.com ile iki hesap da o alandaysa clsw onayı önceden yazar;
-  soru çıkmaz (oturum geçmişi yeni hesapla sürer). Liste: clsw trust · kapatmak: clsw trust off
+  Claude Code'un "This session belongs to another account" sorusunun onayı geçişte önceden yazılır;
+  açık oturumlar soruda beklemeden yeni hesapla sürer.
 
 Açık oturumlar (clsw process):
   Her claude sürecinin profili, klasörü, durumu ve nasıl açıldığı (terminal, claude -p, kanal):
@@ -479,6 +477,7 @@ def slot_info(s):
         "oauth": creds.get("claudeAiOauth") or {},
         "email": acct.get("emailAddress") if isinstance(acct, dict) else None,
         "account_uuid": acct.get("accountUuid") if isinstance(acct, dict) else None,
+        "org_uuid": acct.get("organizationUuid") if isinstance(acct, dict) else None,
         "sub_start": acct.get("subscriptionCreatedAt") if isinstance(acct, dict) else None,
     }
 
@@ -554,6 +553,88 @@ def profile_cache_put(o, email, uuid):
             atomic_write(_state("profile-cache.json"), json.dumps(cache, ensure_ascii=False).encode())
         except OSError:
             pass
+
+
+# ---- otomatik ödeme (clsw list OTO ÖDEME sütunu)
+# Sunucu "yenilenecek mi" diye ayrı bir alan vermiyor (web'deki abonelik ayrıntısı bu girişle açılmıyor). Okunabilenler:
+# profile → organization.subscription_status ("active" dışındaki değer yenilenmeyeceğini gösterir), billing_type,
+# payment_auth_hosted_invoice_url (ödeme banka onayı bekliyor) ve organizations/<org>/payment_method (kayıtlı ödeme
+# yöntemi; yoksa null). Mağaza abonelikleri (Google Play vb.) mağazadan yönetilir: durumları boş gelir.
+SUB_TTL = 3600                       # sn; sorunsuz durum bu kadar önbellekte, sorunlu durum USAGE_FRESH kadar
+SUB_STATUS = {"canceled": "kapalı", "cancelled": "kapalı", "past_due": "ödeme gecikti", "unpaid": "ödenmedi",
+              "incomplete": "ödeme tamamlanmadı", "incomplete_expired": "ödeme tamamlanmadı", "paused": "duraklatıldı"}
+SUB_NOTES = (("açık", "abonelik etkin (yenilemesi iptal edilip süresi bekleyen de açık görünebilir)"),
+             ("kapalı", "abonelik iptal edilmiş, çekim yapılmaz"),
+             ("kart yok", "kayıtlı ödeme yöntemi yok, çekilemez"),
+             ("ödeme gecikti", "son çekim başarısız"),
+             ("onay bekliyor", "ödeme banka onayı istiyor (claude.ai → Settings → Billing)"))
+
+
+def sub_problem(sub):
+    """Otomatik ödemeyi durduran şeyin kısa adı; yoksa None."""
+    if sub.get("auth"):
+        return "onay bekliyor"
+    st = sub.get("status")
+    if st and st not in ("active", "trialing"):
+        return SUB_STATUS.get(st, str(st))
+    if st and sub.get("card") is False and sub.get("billing") == "stripe_subscription":   # sözleşmeli plan faturayla
+        return "kart yok"
+    return None
+
+
+def store_name(sub):
+    """Durumu gelmeyen mağaza aboneliğinin adı ("google_play_subscription" → "Google Play"); değilse None."""
+    billing = str(sub.get("billing") or "")
+    if sub.get("status") or billing.startswith("stripe") or not billing.endswith("_subscription"):
+        return None
+    return billing[:-len("_subscription")].replace("_", " ").title()
+
+
+def autopay_cell(sub):
+    """OTO ÖDEME: abonelik gününde kendiliğinden yenilenecek mi. Sorun kırmızı; mağaza aboneliği mağazanın adıyla."""
+    if not sub:
+        return dim("-")
+    bad = sub_problem(sub)
+    if bad:
+        return red(bad)
+    return green("açık") if sub.get("status") else dim(store_name(sub) or "-")
+
+
+def sub_cache_get(key):
+    hit = (read_json(_state("sub-cache.json")) or {}).get(key or "-") or {}
+    sub = hit.get("sub")
+    if not isinstance(sub, dict):
+        return None
+    ttl = USAGE_FRESH if sub_problem(sub) else SUB_TTL    # sorun düzeltilince bir sonraki list'te görünsün
+    return sub if time.time() - hit.get("ts", 0) < ttl else None
+
+
+def sub_fetch(key, f_prof, f_card):
+    """Abonelik durumunu iki yanıttan çıkarıp önbelleğe yazar. Alınamazsa None: liste bundan bozulmaz."""
+    try:
+        org = f_prof.result().get("organization") or {}
+    except Exception:
+        return None
+    card, keep = None, True
+    if f_card is not None:
+        try:
+            card = f_card.result() is not None
+        except urllib.error.HTTPError as e:
+            keep = 400 <= e.code < 500 and e.code != 429   # yetki yok (takım üyesi) kalıcı; diğerleri bir dahakine
+        except Exception:
+            keep = False
+    sub = {"status": org.get("subscription_status"), "billing": org.get("billing_type"), "card": card,
+           "auth": bool(org.get("payment_auth_hosted_invoice_url"))}
+    if keep and key:
+        with _usage_lock:
+            cache = read_json(_state("sub-cache.json")) or {}
+            cache[key] = {"ts": time.time(), "sub": sub}
+            try:
+                os.makedirs(STATE_ROOT, mode=0o700, exist_ok=True)
+                atomic_write(_state("sub-cache.json"), json.dumps(cache, ensure_ascii=False).encode())
+            except OSError:
+                pass
+    return sub
 
 
 def usage_cache_put(key, usage, src):
@@ -735,15 +816,20 @@ def fetch_live(info):
             fresh = (cached.get("src") == "api" and isinstance(cached.get("usage"), dict)
                      and time.time() - cached.get("ts", 0) < USAGE_FRESH)
             known = profile_cache_get(o)
-            with ThreadPoolExecutor(2) as ex:
-                f_prof = None if known else ex.submit(api_get, o["accessToken"], "profile")
+            sub = sub_cache_get((known or {}).get("uuid"))   # token'ın hesabıyla: uyuşmayan profil başka satıra karışmasın
+            org = o.get("organizationUuid") or info.get("org_uuid")
+            with ThreadPoolExecutor(3) as ex:
+                f_prof = None if known and sub else ex.submit(api_get, o["accessToken"], "profile")
                 f_usage = None if fresh else ex.submit(api_get, o["accessToken"], USAGE_PATH)
+                f_card = None if sub or not org else ex.submit(
+                    api_get, o["accessToken"], f"organizations/{org}/payment_method")
                 if known:
                     info["token_email"], info["token_uuid"] = known["email"], known.get("uuid")
                 else:
                     acct = f_prof.result().get("account") or {}
                     info["token_email"], info["token_uuid"] = acct.get("email"), acct.get("uuid")
                     profile_cache_put(o, info["token_email"], info["token_uuid"])
+                info["sub"] = sub or sub_fetch(info["token_uuid"], f_prof, f_card)
                 try:
                     if fresh:                    # arka arkaya clsw list: az önceki sonuç, API'yi yormadan
                         info["usage"] = cached["usage"]
@@ -788,7 +874,7 @@ def fmt_delta(sec):
 
 def expires_cell(o, now=None):
     """EXPIRES AT: girişin (yenileme token'ı) bittiği an; sonra o profili açıp /login gerekir.
-    3 günden az kaldıysa sarı, geçtiyse kırmızı."""
+    3 günden az kaldıysa sarı, geçtiyse kırmızı (renk kapalıyken "(dolmuş)" yazısıyla)."""
     now = time.time() if now is None else now
     ms = o.get("refreshTokenExpiresAt")
     if not o.get("refreshToken"):
@@ -798,7 +884,7 @@ def expires_cell(o, now=None):
     t = ms / 1000
     txt = clock(t)
     if t <= now:
-        return red(txt + " (dolmuş)")
+        return red(txt) if USE_COLOR else txt + " (dolmuş)"
     return yellow(txt) if t - now < 3 * 86400 else txt
 
 
@@ -950,10 +1036,13 @@ def _run(cmd):
 
 
 def _is_claude(comm):
-    return os.path.basename(comm) == "claude" or "/claude/versions/" in comm
+    name = re.split(r"[\\/]", comm)[-1]
+    return name == "claude" or name.lower() == "claude.exe" or "/claude/versions/" in comm
 
 
 def running_sessions():
+    if os.name == "nt":                              # ps/lsof yok: oturum kayıtları + süreç tablosu
+        return record_sessions(win_processes(), win_proc_start)
     slot_by_dir = {os.path.realpath(s["dir"]): s["name"] for s in SLOTS}
     procs = {}  # pid → (ppid, tty, comm): ebeveyn zinciri (ssh mi, başka bir claude'un alt süreci mi) için
     rows = []
@@ -989,10 +1078,118 @@ def running_sessions():
         s.update(session_record(cfg_dir, pid))
         s["kind"], s["what"] = session_kind(s)
         sessions.append(s)
+    return _sort_sessions(sessions)
+
+
+def _sort_sessions(sessions):
     order = {s["name"]: i for i, s in enumerate(SLOTS)}
     sessions.sort(key=lambda s: (order.get(s["slot"], 99), KIND_ORDER.get(s["kind"], 99), s.get("sort", ""),
                                  int(s["pid"])))
     return sessions
+
+
+def win_processes():
+    """Windows süreç tablosu (Toolhelp): {pid: (ebeveyn pid, "", program adı)}."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):                   # PROCESSENTRY32W
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", wintypes.LONG), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260)]
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)      # TH32CS_SNAPPROCESS
+    if snap in (None, wintypes.HANDLE(-1).value):
+        return {}
+    out, e = {}, Entry()
+    e.dwSize = ctypes.sizeof(Entry)
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            out[str(e.th32ProcessID)] = (str(e.th32ParentProcessID), "", e.szExeFile)
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def win_proc_start(pid):
+    """Windows'ta sürecin başlama zamanı (FILETIME tam sayısı; oturum kaydındaki procStart ile aynı birim).
+    Süreç yoksa ya da sorgulanamıyorsa None."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k32.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
+            return None
+        return (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+    finally:
+        k32.CloseHandle(h)
+
+
+def _etime(sec):
+    """Saniye → ps'in etime biçimi ([gg-]ss:dd:ss); tablo onu fmt_etime ile okur."""
+    sec = max(0, int(sec))
+    d, rem = divmod(sec, 86400)
+    return (f"{d}-" if d else "") + f"{rem // 3600:02d}:{rem % 3600 // 60:02d}:{rem % 60:02d}"
+
+
+def _real_parents(pid, procs, started):
+    """pid'in ebeveyn zinciri, gerçek olduğu yere kadar. Windows ölen ebeveynin pid'ini çocukta bırakır, o pid
+    başka bir sürece geçebilir: çocuğundan sonra başlamış süreç ebeveyn değildir."""
+    chain, cur, born = {}, pid, started(int(pid))
+    for _ in range(12):
+        if cur not in procs:
+            break
+        ppid = procs[cur][0]
+        parent_born = started(int(ppid)) if ppid in procs else None
+        if born is not None and parent_born is not None and parent_born > born:
+            chain[cur] = ("0",) + tuple(procs[cur][1:])
+            break
+        chain[cur] = procs[cur]
+        cur, born = ppid, parent_born
+    return chain
+
+
+def record_sessions(procs, started):
+    """ps/lsof olmayan yerde (Windows) açık oturumlar: <profil>/sessions/<pid>.json kaydı olan canlı süreçler.
+    procs: {pid: (ebeveyn pid, tty, program)} · started(pid): sürecin başlama zamanı ya da None."""
+    sessions = []
+    for slot in SLOTS:
+        for path in sorted(glob.glob(os.path.join(slot["dir"], "sessions", "*.json"))):
+            pid = os.path.basename(path)[:-5]
+            if not pid.isdigit() or pid not in procs:
+                continue
+            rec = read_json(path) or {}
+            start, want = started(int(pid)), rec.get("procStart")
+            if start is None or not want:            # karşılaştırılamıyor (eski sürüm kaydı, erişim yok): ada bakılır
+                if not _is_claude(procs[pid][2]):
+                    continue
+            elif str(start) != str(want):
+                continue                             # pid başka bir sürece geçmiş
+            age = time.time() - (epoch(rec.get("startedAt")) or time.time())
+            s = {"pid": pid, "slot": slot["name"], "etime": _etime(age), "cwd": tilde(rec.get("cwd") or "?"),
+                 "tty": "", "env": {}, "cfg_dir": slot["dir"], "full": "",
+                 "entrypoint": rec.get("entrypoint"), "version": claude_version(str(rec.get("version") or ""))}
+            s.update(ancestry(pid, _real_parents(pid, procs, started)))
+            s.update(session_record(slot["dir"], pid))
+            s["kind"], s["what"] = session_kind(s)
+            sessions.append(s)
+    return _sort_sessions(sessions)
 
 
 def print_sessions(sessions, detail=False):
@@ -1024,7 +1221,7 @@ def print_sessions(sessions, detail=False):
 # durumu <profil>/sessions/<pid>.json'dan, yaptığı iş <profil>/projects/<klasör>/<oturum>.jsonl kaydından gelir.
 
 ENV_NAMES = ("CLAUDE_CONFIG_DIR",)
-TAIL_BYTES = (2 << 20, 16 << 20)     # kaydın sonundan okunan: önce 2 MB, tur başı bulunmazsa 16 MB
+TAIL_BYTES = (2 << 20, 16 << 20)     # kaydın sonundan okunan: önce 2 MB, tur başı bulunmazsa 16 MB, sonra tamamı
 HEAD_BYTES = 512 << 10               # ilk istem için kaydın başından okunan
 KIND_ORDER = {"kanal": 0, "terminal": 1, "p": 2, "diger": 3}
 _CHANNEL_TAG = re.compile(r"\s*<channel\s([^>]*)>(.*?)(?:</channel>\s*)?$", re.S)
@@ -1143,6 +1340,30 @@ def classify(k):
     return None
 
 
+def queued_message(k):
+    """Tur sürerken yazılan mesaj user satırı olmaz: önce kuyruğa girer (queue-operation), araya alınınca ek
+    (queued_command) olarak kaydedilir. (tür, metin, zaman) ya da None."""
+    if k.get("type") == "queue-operation":
+        text = _content_text(k)
+        if k.get("operation") != "enqueue":
+            return None
+        if _CHANNEL_TAG.match(text):
+            return "kanal", _channel_body(text), epoch(k.get("timestamp"))
+        if text.lstrip().startswith("<"):
+            return None                              # kuyruk satırında kaynak yazmaz; etiketle başlayan bildirimdir
+        return "istem", text, epoch(k.get("timestamp"))
+    a = k.get("attachment") or {}
+    if k.get("type") != "attachment" or a.get("type") != "queued_command":
+        return None
+    origin = (a.get("origin") or {}).get("kind")
+    text, ts = _content_text(k), epoch(a.get("timestamp") or k.get("timestamp"))
+    if origin == "channel":
+        return "kanal", _channel_body(text), ts
+    if a.get("isMeta") or origin not in (None, "human"):
+        return None                                  # alt-agent raporu, görev bildirimi
+    return "istem", text, ts
+
+
 class TurnTracker:
     """Kaydı baştan sona yürür; her an süren turun türünü, mesajını ve zamanını tutar."""
 
@@ -1151,6 +1372,10 @@ class TurnTracker:
         self._tools = {}
 
     def feed(self, k):
+        q = queued_message(k)
+        if q:
+            self.kind, self.text, self.ts = q
+            return
         if k.get("type") == "assistant":
             ids = [p.get("id") for p in (k.get("message") or {}).get("content") or []
                    if isinstance(p, dict) and p.get("type") == "tool_use" and p.get("id")]
@@ -1227,7 +1452,20 @@ def _step(k):
     return last
 
 
+def _all_records(path):
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                k = parse_record(raw)
+                if k:
+                    yield k
+    except OSError:
+        return
+
+
 def _tail_records(path, nbytes):
+    if nbytes is None:                               # kaydın tamamı: belleğe almadan, satır satır
+        return _all_records(path), True
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
@@ -1248,7 +1486,7 @@ def transcript_summary(path):
     if "sum:" + path in _cache:
         return _cache["sum:" + path]
     tr, step, step_ts = TurnTracker(), None, None
-    for nbytes in TAIL_BYTES:
+    for nbytes in tuple(TAIL_BYTES) + (None,):       # medya ağırlıklı oturumda son mesaj 16 MB'tan da geride kalır
         records, whole = _tail_records(path, nbytes)
         tr, step, step_ts = TurnTracker(), None, None
         for k in records:
@@ -1333,12 +1571,15 @@ def status_cell(s):
 def session_kind(s):
     """(tür, NE sütunu) — argümanlardan ve terminalden; kayıt okunmaz."""
     full = s["full"]
+    entry = s.get("entrypoint") or ""                # komut satırı okunamayan yerde (Windows) oturum kaydından
     if "--channels" in full:
         return "kanal", "kanal oturumu · " + s["cwd"]
-    if re.search(r"\s(-p|--print)(\s|$)", full):
+    if re.search(r"\s(-p|--print)(\s|$)", full) or entry.startswith("sdk"):
         return "p", "claude -p · " + s["cwd"]
     if s["tty"] not in ("??", "-", ""):
         return "terminal", f"terminal ({'ssh ' if s['ssh'] else ''}{s['tty']}) · {s['cwd']}"
+    if entry == "cli":
+        return "terminal", f"terminal{' (ssh)' if s['ssh'] else ''} · {s['cwd']}"
     return "diger", s["cwd"]
 
 
@@ -1347,12 +1588,13 @@ def detail_lines(s):
     out = []
     try:
         summ = transcript_summary(s["transcript"]) if s.get("transcript") else None
-        kind = s["kind"]
-        if kind == "p":
+        head = ""
+        if s["kind"] == "p":
             head = first_prompt(s["transcript"]) if s.get("transcript") else ""
             if head:
                 out.append(("≡", quote(head, 120)))
-        elif summ and summ["kind"]:
+        # köprü oturumu (claude -p'ye art arda mesaj): görevin altında son mesaj; tek seferlik işte ikisi aynıdır
+        if summ and summ["kind"] and not (head and (summ["text"] or "").strip() == head.strip()):
             what = "son mesaj" if summ["kind"] == "kanal" else "son istem"
             out.append(("›", f"{clock(summ['ts'])} {what}: {quote(summ['text'])}"))
         if s.get("parent_claude"):
@@ -2246,18 +2488,24 @@ def cmd_list():
         rows.append([bold(i["slot"]["name"]), email, plan_label(i["oauth"]),
                      usage_cell(u.get("five_hour")), usage_cell(u.get("seven_day")),
                      resets_cell(u), expires_cell(i["oauth"]),
-                     payment_cell(i["sub_start"], paydays.get(i["account_uuid"])) if same else dim("-"), status])
+                     payment_cell(i["sub_start"], paydays.get(i["account_uuid"])) if same else dim("-"),
+                     autopay_cell(i.get("sub")), status])
 
     print(bold("Hesaplar"))
-    print_table(["KOMUT", "HESAP", "PLAN", "5 SAAT", "7 GÜN", "RESET", "EXPIRES AT", "ÖDEME", "DURUM"], rows)
+    print_table(["KOMUT", "HESAP", "PLAN", "5 SAAT", "7 GÜN", "RESET", "EXPIRES AT", "ÖDEME", "OTO ÖDEME", "DURUM"], rows)
     print(dim("  5 SAAT / 7 GÜN: % kullanım + sıfırlanmasına kalan süre"))
     print(dim("  RESET = kalan limit sıfırlama hakkı + son kullanma tarihi · yeşil: şimdi kullanılabilir"
               " · kullanmak için o profili açıp /limit-reset"))
     print(dim("  EXPIRES AT = girişin bittiği an; sonra o profili açıp /login"))
-    guess = any("~" in r[-2] for r in rows)
+    guess = any("~" in r[-3] for r in rows)
     print(dim("  ÖDEME = aboneliğin yenileneceği gün + kalan süre" + (
         " · ~ = abonelik başlangıcına göre tahmin; plan yükselttiysen gün kayar, düzeltmek için: clsw odeme claude 22"
         if guess else "")))
+    shown = {ANSI.sub("", autopay_cell(i.get("sub"))) for i in infos}      # yalnız tabloda görünen durumlar açıklanır
+    stores = sorted(shown & {store_name(i["sub"]) for i in infos if i.get("sub")})
+    print(dim("  " + " · ".join(
+        ["OTO ÖDEME = ödeme günü kendiliğinden çekilecek mi"] + [f"{k} = {v}" for k, v in SUB_NOTES if k in shown]
+        + ([" / ".join(stores) + " = mağazadan yönetilir, buradan görünmez"] if stores else []))))
     statuses = {i.get("status") for i in infos}
     if statuses & set(NEEDS_LOGIN):
         print(dim("  " + " / ".join(x for x in NEEDS_LOGIN if x in statuses) + " = o profili açıp /login"))
@@ -2408,53 +2656,19 @@ def nudge_sessions(slots):
 
 # Claude Code'un "bu oturum başka hesaba ait" sorusu: "Continue, and don't ask again" seçilince profilin
 # .claude.json'una approvedAccountMoves["login:<hesap>:<org>>login:<hesap>:<org>"] = true yazar (2.1.348'de
-# görüldü, belgelenmemiş). Güvenilen alanlar arasında clsw bunu geçişte önceden yazar; tmux dışındaki
-# terminal oturumları da soruda takılmaz. Alan adı değişirse soru geri gelir, geçiş bozulmaz.
-TRUST_CMDS = ("trust", "guven", "güven")
-TRUST_FILE = "trust-domains"
-
-
-def trusted_domains():
-    try:
-        with open(_state(TRUST_FILE), encoding="utf-8") as f:
-            return {x.strip().lower().lstrip("@") for x in f if x.strip() and not x.startswith("#")}
-    except OSError:
-        return set()
-
-
-def cmd_trust(args):
-    cur = trusted_domains()
-    if args == ["off"]:
-        cur = set()
-    else:
-        for d in args:
-            d = d.strip().lower().lstrip("@")
-            if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", d):
-                die(f"Alan adı değil: {d} (örnek: clsw trust example.com)", 2)
-            cur.add(d)
-    if args:
-        os.makedirs(STATE_ROOT, mode=0o700, exist_ok=True)
-        atomic_write(_state(TRUST_FILE), "".join(d + "\n" for d in sorted(cur)).encode())
-    if cur:
-        print("Hesap sorusu önlenen alanlar: " + ", ".join(sorted(cur)))
-        print(dim("  İki hesap da bu alandaysa geçişte açık oturumlar soru sormadan yeni hesapla sürer."))
-    else:
-        print("Güvenilen alan yok; açık oturum hesap değişince Claude Code sorar.")
-
-
+# görüldü, belgelenmemiş). clsw bunu geçişte önceden yazar; açık oturumlar soruda takılmaz.
+# Alan adı değişirse soru geri gelir, geçiş bozulmaz.
 def _login_id(global_json):
     o = (global_json or {}).get("oauthAccount") or {}
     if o.get("accountUuid") and o.get("organizationUuid"):
-        return f"login:{o['accountUuid']}:{o['organizationUuid']}", (o.get("emailAddress") or "").lower()
-    return None, None
+        return f"login:{o['accountUuid']}:{o['organizationUuid']}"
+    return None
 
 
 def approve_moves(ja, jb, before_a, before_b):
-    """Değişimden önceki iki hesap güvenilen alandaysa iki profile de iki yönlü onayı yazar."""
-    (ia, ea), (ib, eb) = _login_id(before_a), _login_id(before_b)
-    trusted = trusted_domains()
-    if not (ia and ib and ia != ib and trusted
-            and ea.rpartition("@")[2] in trusted and eb.rpartition("@")[2] in trusted):
+    """İki profile de iki yönlü onayı yazar."""
+    ia, ib = _login_id(before_a), _login_id(before_b)
+    if not (ia and ib and ia != ib):
         return False
     for j in (ja, jb):
         moves = j.get("approvedAccountMoves")
@@ -2526,7 +2740,7 @@ def cmd_swap(a, b):
     print(f"  {bold(b['name']):<8}  {eb:<{w}}  →  {bold(nb)}")
     print(dim(f"  Yedek: {tilde(backup)}"))
     if approved:
-        print(dim("  Açık oturumlarda hesap sorusu çıkmaz (clsw trust)."))
+        print(dim("  Açık oturumlarda hesap sorusu çıkmaz."))
 
     nudge_sessions(pair)
     names = {s["name"] for s in pair}
@@ -3155,9 +3369,6 @@ def dispatch(argv):
     FORCE = len(args) != len(argv) - 1
     cmd = args[0] if args else "help"
     by_name = {s["name"]: s for s in SLOTS}
-    if cmd.lower() in TRUST_CMDS:
-        cmd_trust(args[1:])
-        return []
     if cmd.lower() in GENERATE_CMDS:
         cmd_generate(args[1:])
         return []

@@ -23,6 +23,7 @@ def load(root):
         str(root / ('.claude' if i == 1 else f'.claude{i}')),
         str(root / '.claude.json' if i == 1 else root / f'.claude{i}/.claude.json'))
         for i in range(1, 11)]
+    g['real_running_sessions'] = g['running_sessions']
     g['running_sessions'] = lambda: []
     g['activate'] = lambda slots: None  # gerçek API/claude çağrısı yapma
     return g
@@ -130,7 +131,7 @@ class SwapTests(unittest.TestCase):
         self.assertFalse(Path(self.slots[2]['creds']).exists())
 
 
-class TrustTests(unittest.TestCase):
+class ApproveMovesTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -157,12 +158,7 @@ class TrustTests(unittest.TestCase):
     def moves(self, index):
         return json.loads(Path(self.slots[index]['json']).read_text()).get('approvedAccountMoves')
 
-    def test_without_trust_nothing_written(self):
-        self.call('claude', 'claude2')
-        self.assertEqual(self.moves(0), {'login:X:OX>login:Y:OY': True})
-
-    def test_trusted_swap_approves_both_ways_in_both_profiles(self):
-        self.assertIn('ornek.test', self.call('trust', '@ORNEK.test'))
+    def test_swap_approves_both_ways_in_both_profiles(self):
         self.assertIn('hesap sorusu çıkmaz', self.call('claude', 'claude2'))
         want = {'login:X:OX>login:Y:OY': True, 'login:A:OA>login:B:OB': True, 'login:B:OB>login:A:OA': True}
         self.assertEqual(self.moves(0), want)
@@ -170,18 +166,10 @@ class TrustTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(self.slots[0]['json']).read_text())['oauthAccount']['emailAddress'],
                          'veli@ornek.test')
 
-    def test_other_domain_not_approved(self):
-        self.seed(1, 'veli@diger.test', 'B', 'OB')
-        self.call('trust', 'ornek.test')
+    def test_missing_ids_write_nothing(self):
+        Path(self.slots[1]['json']).write_text(json.dumps({'oauthAccount': {'emailAddress': 'veli@ornek.test'}}))
         self.call('claude', 'claude2')
         self.assertEqual(self.moves(0), {'login:X:OX>login:Y:OY': True})
-
-    def test_trust_off_and_bad_domain(self):
-        self.call('trust', 'ornek.test')
-        self.assertIn('Güvenilen alan yok', self.call('trust', 'off'))
-        with self.assertRaises(SystemExit):
-            self.call('trust', 'ornek')
-        self.assertEqual(self.g['trusted_domains'](), set())
 
 
 class ExpiryTests(unittest.TestCase):
@@ -960,6 +948,9 @@ class ListCellTests(unittest.TestCase):
         t = now + 25 * 86400
         self.assertEqual(cell({'refreshToken': 'r', 'refreshTokenExpiresAt': t * 1000}), g['clock'](t))
         self.assertTrue(cell({'refreshToken': 'r', 'refreshTokenExpiresAt': (now - 60) * 1000}).endswith('(dolmuş)'))
+        g['USE_COLOR'] = True                                                 # renkliyken kırmızı yeter
+        self.assertNotIn('dolmuş', cell({'refreshToken': 'r', 'refreshTokenExpiresAt': (now - 60) * 1000}))
+        g['USE_COLOR'] = False
         self.assertEqual(cell({}), '-')                                       # giriş yok
         self.assertEqual(cell({'refreshToken': 'r'}), '?')
 
@@ -1129,6 +1120,137 @@ class PaymentTests(unittest.TestCase):
                 self.run_cmd('odeme', *args)
             self.assertEqual(e.exception.code, 2, args)
         self.assertIn('~13', self.row('a@example.test'))
+
+
+class AutoPayTests(unittest.TestCase):
+    """OTO ÖDEME sütunu: profile'daki abonelik durumu + kayıtlı ödeme yöntemi; sorunsuz durum önbellekte kalır."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.g = load(self.root)
+        self.g['USE_COLOR'] = False
+        self.calls, self.card_error = [], None
+        self.org = {'subscription_status': 'active', 'billing_type': 'stripe_subscription',
+                    'payment_auth_hosted_invoice_url': None}
+        self.card = {'type': 'card', 'last4': '4242'}
+        self.info = {'slot': self.g['SLOTS'][0], 'exists': True, 'email': 'a@example.test',
+                     'oauth': {'accessToken': 't', 'accountUuid': 'U1', 'organizationUuid': 'O1', 'expiresAt': 9e12}}
+
+        def fake(token, path):
+            import urllib.error
+            self.calls.append(path)
+            if path == 'profile':
+                return {'account': {'email': 'a@example.test', 'uuid': 'U1'}, 'organization': self.org}
+            if path == 'organizations/O1/payment_method':
+                if self.card_error:
+                    raise urllib.error.HTTPError('u', self.card_error, 'x', {}, None)
+                return self.card
+            return {'five_hour': {'utilization': 5}}
+        self.g['api_get'] = fake
+
+    def live(self, **extra):
+        self.calls.clear()
+        return self.g['fetch_live'](dict(self.info, **extra))
+
+    def cell(self, **sub):
+        return self.g['autopay_cell']({'status': 'active', 'billing': 'stripe_subscription', 'card': True,
+                                       'auth': False, **sub})
+
+    def test_active_subscription_with_card_is_on(self):
+        info = self.live()
+        self.assertEqual(info['sub'], {'status': 'active', 'billing': 'stripe_subscription', 'card': True, 'auth': False})
+        self.assertIn('organizations/O1/payment_method', self.calls)
+        self.assertEqual(self.g['autopay_cell'](info['sub']), 'açık')
+        self.assertNotIn('status', info)
+
+    def test_healthy_state_is_cached(self):
+        self.live()
+        info = self.live()
+        self.assertEqual(info['sub']['status'], 'active')
+        self.assertNotIn('profile', self.calls)                              # bir saat içinde yeniden sorulmaz
+        self.assertNotIn('organizations/O1/payment_method', self.calls)
+
+    def test_problem_state_is_asked_again(self):
+        self.org['subscription_status'] = 'canceled'
+        self.assertEqual(self.g['autopay_cell'](self.live()['sub']), 'kapalı')
+        cache = self.root / '.claudeswap' / 'sub-cache.json'
+        old = json.loads(cache.read_text())
+        old['U1']['ts'] -= 120                                               # iki dakika geçti
+        cache.write_text(json.dumps(old))
+        self.org['subscription_status'] = 'active'                           # abonelik yeniden başlatıldı
+        self.assertEqual(self.g['autopay_cell'](self.live()['sub']), 'açık')
+
+    def test_org_id_from_claude_json_when_login_has_none(self):
+        info = self.live(oauth={'accessToken': 't', 'expiresAt': 9e12}, account_uuid='U1', org_uuid='O1')
+        self.assertIs(info['sub']['card'], True)
+
+    def test_no_card_on_file(self):
+        self.card = None
+        self.assertEqual(self.g['autopay_cell'](self.live()['sub']), 'kart yok')
+
+    def test_refused_card_request_is_remembered(self):
+        self.card_error = 403                                                # takım üyesi: ödeme yöntemini göremez
+        info = self.live()
+        self.assertNotIn('status', info)                                     # liste bozulmaz
+        self.assertIsNone(info['sub']['card'])
+        self.assertEqual(self.g['autopay_cell'](info['sub']), 'açık')
+        self.live()
+        self.assertNotIn('organizations/O1/payment_method', self.calls)      # kalıcı hata: önbellekte kalır
+
+    def test_failed_card_request_is_asked_again(self):
+        self.card_error = 500
+        self.assertNotIn('status', self.live())
+        self.live()
+        self.assertIn('organizations/O1/payment_method', self.calls)         # geçici hata: bir dahakine yeniden
+
+    def test_state_is_stored_under_the_account_of_the_token(self):
+        self.live(oauth=dict(self.info['oauth'], accountUuid='BASKA'))       # "hesap uyuşmuyor": giriş başka hesap diyor
+        cache = json.loads((self.root / '.claudeswap' / 'sub-cache.json').read_text())
+        self.assertEqual(list(cache), ['U1'])                                # başka hesabın satırına karışmaz
+
+    def test_profile_error_leaves_cell_empty(self):
+        self.live()                                                          # kimlik önbellekte
+        (self.root / '.claudeswap' / 'sub-cache.json').unlink()
+        ok = self.g['api_get']
+
+        def flaky(token, path):
+            if path == 'profile':
+                raise OSError('ağ')
+            return ok(token, path)
+        self.g['api_get'] = flaky
+        info = self.live()
+        self.assertNotIn('status', info)                                     # liste bozulmaz
+        self.assertIsNone(info['sub'])
+        self.assertEqual(self.g['autopay_cell'](None), '-')
+
+    def test_cells(self):
+        self.assertEqual(self.cell(), 'açık')
+        self.assertEqual(self.cell(status='trialing'), 'açık')
+        self.assertEqual(self.cell(status='canceled'), 'kapalı')
+        self.assertEqual(self.cell(status='past_due'), 'ödeme gecikti')
+        self.assertEqual(self.cell(status='yeni_durum'), 'yeni_durum')        # bilinmeyen değer olduğu gibi
+        self.assertEqual(self.cell(auth=True), 'onay bekliyor')
+        self.assertEqual(self.cell(card=False), 'kart yok')
+        self.assertEqual(self.cell(card=False, billing='stripe_subscription_contracted'), 'açık')   # faturayla ödenen plan
+        self.assertEqual(self.cell(status=None, billing='google_play_subscription', card=False), 'Google Play')
+        self.assertEqual(self.cell(status=None, billing=None, card=None), '-')
+
+    def test_list_shows_column_and_note(self):
+        Path(self.info['slot']['dir']).mkdir(exist_ok=True)
+        Path(self.info['slot']['json']).write_text(json.dumps({'oauthAccount': {
+            'emailAddress': 'a@example.test', 'accountUuid': 'U1', 'organizationUuid': 'O1'}}))
+        sub = {'status': 'canceled', 'billing': 'stripe_subscription', 'card': True, 'auth': False}
+        self.g['fetch_live'] = lambda i: {**i, 'sub': sub if i['email'] else None}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.g['dispatch'](['clsw', 'list'])
+        text = out.getvalue()
+        self.assertIn('OTO ÖDEME', text.splitlines()[1])
+        self.assertIn('kapalı', next(x for x in text.splitlines() if 'a@example.test' in x))
+        self.assertIn('kapalı = ', text)                                      # yalnız görünen durumun açıklaması
+        self.assertNotIn('kart yok = ', text)
+        self.assertNotIn('açık = ', text)
 
 
 class UsageCacheTests(unittest.TestCase):
@@ -1313,6 +1435,209 @@ class OpenSessionSwapTests(unittest.TestCase):
         self.swap([])
         for s in (self.a, self.b):
             self.assertGreater(os.path.getmtime(s['creds']), 1000)
+
+
+class SessionDetailTests(unittest.TestCase):
+    """clsw process: oturum kaydından son mesaj. Tur sürerken yazılan mesaj user satırı olmaz; kuyruğa girer
+    (queue-operation), araya alınınca ek (queued_command) olarak kaydedilir."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.g = load(self.root)
+        self.g['USE_COLOR'] = False
+        self.t0 = __import__('time').time() - 3600
+
+    def prompt(self, text, dt):
+        return {'type': 'user', 'promptSource': 'sdk', 'turnOrigin': 'sdk', 'timestamp': iso(self.t0 + dt),
+                'entrypoint': 'sdk-cli', 'message': {'content': text}}
+
+    def queued(self, text, dt, **extra):
+        return {'type': 'attachment', 'timestamp': iso(self.t0 + dt + 20),
+                'attachment': {'type': 'queued_command', 'prompt': text, 'commandMode': 'prompt',
+                               'timestamp': iso(self.t0 + dt), **extra}}
+
+    def summary(self, records):
+        path = self.root / 'kayit.jsonl'
+        write_jsonl(path, records)
+        return self.g['transcript_summary'](str(path))
+
+    def test_message_written_mid_turn_is_the_last_message(self):
+        s = self.summary([self.prompt('[Ali] ilk iş', 0), asst('m1', self.t0 + 1, 10, tools=['toolu_1']),
+                          self.queued('[Ali] arada yazdığım', 60), asst('m2', self.t0 + 90, 10)])
+        self.assertEqual((s['kind'], s['text']), ('istem', '[Ali] arada yazdığım'))
+        self.assertAlmostEqual(s['ts'], self.t0 + 60, places=3)
+
+    def test_agent_report_delivered_mid_turn_is_not_a_user_message(self):
+        report = '<agent-message from="a1">\n[Subagent hand-back] rapor</agent-message>'
+        s = self.summary([self.prompt('asıl iş', 0), asst('m1', self.t0 + 1, 10, tools=['toolu_1']),
+                          self.queued(report, 60, origin={'kind': 'peer', 'from': 'a1'}, isMeta=True),
+                          asst('m2', self.t0 + 90, 10)])
+        self.assertEqual(s['text'], 'asıl iş')
+
+    def test_channel_message_delivered_mid_turn_is_a_channel_message(self):
+        chan = '<channel source="ornek" chat_id="-100" message_id="2" user="ali" user_id="42" ts="x">arada gelen</channel>'
+        s = self.summary([self.prompt('asıl iş', 0), asst('m1', self.t0 + 1, 10, tools=['toolu_1']),
+                          self.queued(chan, 60, origin={'kind': 'channel', 'server': 'plugin:ornek-kanal'}, isMeta=True)])
+        self.assertEqual((s['kind'], s['text']), ('kanal', 'arada gelen'))
+
+    def test_message_waiting_in_queue_is_already_the_last_message(self):
+        s = self.summary([self.prompt('asıl iş', 0), asst('m1', self.t0 + 1, 10, tools=['toolu_1']),
+                          {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': iso(self.t0 + 120),
+                           'content': '[Ali] sırada bekleyen'}])
+        self.assertEqual((s['kind'], s['text']), ('istem', '[Ali] sırada bekleyen'))
+        self.assertAlmostEqual(s['ts'], self.t0 + 120, places=3)
+
+    def test_leaving_the_queue_is_not_a_new_message(self):
+        s = self.summary([self.prompt('asıl iş', 0), asst('m1', self.t0 + 1, 10, tools=['toolu_1']),
+                          {'type': 'queue-operation', 'operation': 'dequeue', 'timestamp': iso(self.t0 + 120)},
+                          {'type': 'queue-operation', 'operation': 'remove', 'timestamp': iso(self.t0 + 121),
+                           'content': 'eski mesaj', 'reason': 'absorbed_mid_turn'}])
+        self.assertEqual((s['kind'], s['text']), ('istem', 'asıl iş'))
+
+    def test_notification_waiting_in_queue_is_not_a_user_message(self):
+        for i, note in enumerate(('<task-notification><task-id>t1</task-id></task-notification>',
+                                  '<agent-message from="a1">\n[Subagent hand-back] rapor</agent-message>')):
+            path = self.root / f'bildirim{i}.jsonl'
+            write_jsonl(path, [self.prompt('asıl iş', 0), asst('m1', self.t0 + 1, 10, tools=['toolu_1']),
+                               {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': iso(self.t0 + 120),
+                                'content': note}])
+            self.assertEqual(self.g['transcript_summary'](str(path))['text'], 'asıl iş', note)
+
+    def test_channel_message_waiting_in_queue_is_a_channel_message(self):
+        chan = '<channel source="ornek" chat_id="-100" message_id="3" user="ali" user_id="42" ts="x">sırada kanal</channel>'
+        s = self.summary([self.prompt('asıl iş', 0), asst('m1', self.t0 + 1, 10, tools=['toolu_1']),
+                          {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': iso(self.t0 + 120),
+                           'content': chan}])
+        self.assertEqual((s['kind'], s['text']), ('kanal', 'sırada kanal'))
+
+    def test_last_message_is_found_beyond_the_tail_windows(self):
+        self.g['TAIL_BYTES'] = (300, 900)                            # medya ağırlıklı oturum: mesajdan sonra çok kayıt
+        s = self.summary([self.prompt('[Ali] videoyu hazırla', 0)]
+                         + [asst(f'm{i}', self.t0 + i, 10, tools=[f'toolu_{i}']) for i in range(1, 12)])
+        self.assertEqual((s['kind'], s['text']), ('istem', '[Ali] videoyu hazırla'))
+        self.assertEqual(s['step'], 'alt-agent: ')                   # son adım yine kaydın sonundan
+
+    def session(self, kind, records):
+        path = self.root / 'oturum.jsonl'
+        write_jsonl(path, records)
+        return {'kind': kind, 'transcript': str(path), 'parent_claude': None}
+
+    def test_p_session_shows_last_message_under_its_task(self):
+        s = self.session('p', [self.prompt('[Ali] projeyi incele', 0), asst('m1', self.t0 + 1, 10),
+                               self.prompt('[Ali] değişiklikleri yap', 600), asst('m2', self.t0 + 601, 10)])
+        lines = self.g['detail_lines'](s)
+        self.assertEqual([m for m, _ in lines], ['≡', '›', '▸'])
+        self.assertEqual(lines[0][1], '«[Ali] projeyi incele»')
+        self.assertIn('son istem: «[Ali] değişiklikleri yap»', lines[1][1])
+
+    def test_one_shot_p_job_shows_only_its_task(self):
+        s = self.session('p', [self.prompt('Sürüm kararını ver; son satır tek JSON.', 0), asst('m1', self.t0 + 1, 10)])
+        self.assertEqual([m for m, _ in self.g['detail_lines'](s)], ['≡', '▸'])
+
+
+class RecordSessionTests(unittest.TestCase):
+    """clsw process, ps/lsof olmayan yerde (Windows): açık oturumlar <profil>/sessions/<pid>.json kayıtlarından."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.g = load(self.root)
+        self.g['USE_COLOR'] = False
+        self.now = __import__('time').time()
+
+    def record(self, slot, pid, **over):
+        d = Path(self.g['SLOTS'][slot]['dir']) / 'sessions'
+        d.mkdir(parents=True, exist_ok=True)
+        rec = {'pid': pid, 'sessionId': f'oturum{pid}', 'cwd': str(self.root / 'is'),
+               'startedAt': int((self.now - 3725) * 1000), 'procStart': str(1000 + pid), 'version': '2.1.358',
+               'kind': 'interactive', 'entrypoint': 'cli', 'status': 'idle',
+               'statusUpdatedAt': int((self.now - 60) * 1000)}
+        rec.update(over)
+        (d / f'{pid}.json').write_text(json.dumps(rec))
+
+    def find(self, procs):
+        got = self.g['record_sessions'](procs, lambda pid: 1000 + pid)
+        return sorted(got, key=lambda s: int(s['pid']))
+
+    def test_open_sessions_come_from_session_records(self):
+        self.record(0, 11)
+        self.record(1, 22, entrypoint='sdk-cli', status='busy')
+        got = self.find({'11': ('5', '', 'claude.exe'), '22': ('7', '', 'claude.exe')})
+        self.assertEqual([(s['pid'], s['slot'], s['kind'], s['status']) for s in got],
+                         [('11', 'claude', 'terminal', 'idle'), ('22', 'claude2', 'p', 'busy')])
+
+    def test_closed_session_and_reused_pid_are_not_listed(self):
+        self.record(0, 11)                                           # süreç kapanmış, kaydı kalmış
+        self.record(0, 12, procStart='777')                          # pid başka bir sürece geçmiş
+        self.assertEqual(self.find({'12': ('1', '', 'notepad.exe')}), [])
+
+    def test_record_without_start_time_counts_only_for_a_claude_process(self):
+        self.record(0, 11, procStart=None)                           # başlama zamanı yazmayan eski sürüm
+        self.record(0, 12, procStart=None)
+        got = self.find({'11': ('1', '', 'C:\\Users\\ali\\.local\\bin\\claude.exe'), '12': ('1', '', 'notepad.exe')})
+        self.assertEqual([s['pid'] for s in got], ['11'])
+
+    def test_table_columns_come_from_the_record(self):
+        self.record(0, 11)
+        self.record(0, 22, entrypoint='sdk-cli')
+        term, job = self.find({'11': ('5', '', 'claude.exe'), '22': ('7', '', 'claude.exe')})
+        self.assertEqual(self.g['fmt_etime'](term['etime']), '1sa 2dk')          # startedAt: 3725 sn önce
+        self.assertEqual(term['version'], (2, 1, 358))
+        self.assertEqual(term['what'], 'terminal · ' + term['cwd'])
+        self.assertEqual(job['what'], 'claude -p · ' + job['cwd'])
+        self.assertTrue(term['cwd'].endswith('is'))
+
+    def test_session_started_by_another_session_names_it(self):
+        self.record(0, 11)
+        self.record(0, 33, entrypoint='sdk-cli')
+        got = {s['pid']: s for s in self.find({'11': ('5', '', 'claude.exe'), '5': ('1', '', 'cmd.exe'),
+                                               '33': ('20', '', 'claude.exe'), '20': ('11', '', 'bash.exe')})}
+        self.assertEqual(got['33']['parent_claude'], '11')
+        self.assertIsNone(got['11']['parent_claude'])
+
+    def test_process_that_started_after_its_child_is_not_its_parent(self):
+        self.record(0, 11)
+        self.record(0, 33, entrypoint='sdk-cli')
+        procs = {'33': ('20', '', 'claude.exe'), '20': ('11', '', 'node.exe'), '11': ('1', '', 'claude.exe')}
+        born = {33: 1033, 20: 500, 11: 1011}                         # 20'nin ebeveyni ölmüş, pid'i 11'e geçmiş
+        got = {s['pid']: s for s in self.g['record_sessions'](procs, born.get)}
+        self.assertIsNone(got['33']['parent_claude'])
+
+    def test_sessions_are_ordered_by_profile_then_kind(self):
+        self.record(1, 5)
+        self.record(0, 30, entrypoint='sdk-cli')
+        self.record(0, 40)
+        got = self.g['record_sessions']({p: ('1', '', 'claude.exe') for p in ('5', '30', '40')}, lambda pid: 1000 + pid)
+        self.assertEqual([(s['slot'], s['kind'], s['pid']) for s in got],
+                         [('claude', 'terminal', '40'), ('claude', 'p', '30'), ('claude2', 'terminal', '5')])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows süreç tablosu')
+    def test_windows_process_table_has_this_process(self):
+        import os
+        ppid, _tty, name = self.g['win_processes']()[str(os.getpid())]
+        self.assertEqual(ppid, str(os.getppid()))
+        self.assertEqual(name.lower(), os.path.basename(sys.executable).lower())
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows süreç başlama zamanı')
+    def test_windows_process_start_time_is_stable_and_none_for_a_missing_pid(self):
+        import os
+        start = self.g['win_proc_start']
+        first = start(os.getpid())
+        self.assertIsInstance(first, int)
+        self.assertGreater(first, 0)
+        self.assertEqual(start(os.getpid()), first)
+        self.assertIsNone(start(0x7FFFFFF0))                         # böyle bir süreç yok
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows: ps/lsof yok')
+    def test_running_sessions_lists_a_live_process_with_a_record_on_windows(self):
+        import os
+        self.record(0, os.getpid(), procStart=str(self.g['win_proc_start'](os.getpid())))
+        self.record(1, 0x7FFFFFF0)                                   # kapanmış oturumun kaydı
+        got = self.g['real_running_sessions']()
+        self.assertEqual([(s['pid'], s['slot'], s['kind']) for s in got], [(str(os.getpid()), 'claude', 'terminal')])
 
 
 if __name__ == '__main__':

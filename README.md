@@ -39,7 +39,7 @@ brew install orjinalp/tap/clsw
 ## Kullanım
 
 ```sh
-clsw list          # hesaplar, limitler, reset hakları, ödeme tarihi
+clsw list          # hesaplar, limitler, reset hakları, ödeme tarihi, otomatik ödeme
 clsw claude3       # claude ile claude3'ün hesaplarını değiştir
 clsw ali@example.com   # o hesabı claude profiline getir
 clsw process       # açık Claude oturumları
